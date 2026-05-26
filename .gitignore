@@ -1,0 +1,5 @@
+__pycache__/
+*.session
+results/*.json
+database/
+D\:\\goog_database/
