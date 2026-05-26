@@ -1,0 +1,21 @@
+{
+    "telegram_api": {
+        "api_id": "32847726",
+        "api_hash": "5eb25f95ecc12f29a8746654bb64933e",
+        "session_name": "person_osint"
+    },
+    "telegram_sessions": [],
+    "api_keys": {
+        "leakcheck": "",
+        "dehashed": "",
+        "dehashed_email": "",
+        "truecaller": "",
+        "truecaller_installation_id": "2ba61ad-a7e3875",
+        "intelx": "",
+        "leakosint": "7130119860:5NaafgdW"
+    },
+    "settings": {
+        "timeout": 15,
+        "max_concurrent_requests": 40
+    }
+}
