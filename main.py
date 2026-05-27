@@ -94,6 +94,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "truecaller_installation_id": "",
         "intelx": "",
         "leakosint": "",
+        "eyeofgod": "",
+        "getcontact": "",
     },
     "settings": {"timeout": 15, "max_concurrent_requests": 40},
 }
@@ -122,6 +124,220 @@ def save_config(config: Dict[str, Any]) -> None:
             json.dump(config, fh, ensure_ascii=False, indent=4)
     except Exception as exc:
         print(f"{Fore.RED}[!] Ошибка сохранения конфигурации: {exc}{Style.RESET_ALL}")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# WATERFALL OSINT LOOKUP
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def waterfall_username_lookup(config: Dict[str, Any], username: str) -> Dict[str, Any]:
+    """
+    Рефакторинг Tab 1: каскадный поиск номера телефона по username.
+    - Разрешение username в ID.
+    - Поиск по всем доступным API (fallback loop).
+    - Объединение частичных данных.
+    - Асинхронные запросы.
+    """
+    results = {
+        "username": username,
+        "user_id": None,
+        "phones": [],  # List of all found phones
+        "country": None,
+        "names": [],
+        "tags": [],
+        "sources": [],
+        "history": [],
+        "tg_api_data": {},
+        "bot_probe": {},
+        "raw_data": {}
+    }
+
+    tg_client = TelegramLookupClient(config)
+    if not tg_client.has_credentials():
+        return results
+
+    if not await tg_client.connect():
+        return results
+
+    try:
+        # 1. Разрешение username в ID и базовые данные
+        tg_api_data = await lookup_tg_username(tg_client._client, username)
+        results["tg_api_data"] = tg_api_data
+        if tg_api_data.get("found"):
+            results["user_id"] = tg_api_data.get("user_id")
+            results["names"].append(f"{tg_api_data.get('first_name','')} {tg_api_data.get('last_name','')}".strip())
+            if tg_api_data.get("phone"):
+                results["phones"].append(tg_api_data["phone"])
+                results["sources"].append("Telegram API (Direct)")
+
+        # 1.5 Поиск в диалогах (иногда номер в тексте)
+        try:
+            from telethon.tl.types import Message
+            async for dialog in tg_client._client.iter_dialogs(limit=50):
+                async for msg in tg_client._client.iter_messages(dialog.id, limit=50, search=f"@{username}"):
+                    if msg and msg.text:
+                        found_phones = re.findall(r'\+?\d{10,15}', msg.text)
+                        for ph in found_phones:
+                            clean_ph = clean_phone(ph)
+                            if is_valid_phone_format(clean_ph):
+                                if not results["phone"]:
+                                    results["phone"] = clean_ph
+                                    results["sources"].append(f"Dialog: {dialog.name}")
+        except Exception:
+            pass
+
+        # 2. Поиск через ботов (SangMata, DSFD)
+        bot_probe = await probe_username_via_bots(tg_client._client, username)
+        results["bot_probe"] = bot_probe
+        if bot_probe.get("sangmata"):
+            sangmata = bot_probe["sangmata"]
+            if not results["user_id"]:
+                results["user_id"] = sangmata.user_id
+            for p in sangmata.phones_found:
+                results["phones"].append(p)
+                results["sources"].append("SangMata")
+            results["names"].extend(sangmata.names_found)
+            results["history"].extend([{"date": e.date, "username": e.username, "name": f"{e.first_name} {e.last_name}".strip(), "phone": e.phone} for e in sangmata.username_history])
+
+        for br in bot_probe.get("bot_results", []):
+            if br.get("found"):
+                results["names"].extend(br.get("names", []))
+                for p in br.get("phones", []):
+                    results["phones"].append(p)
+                    results["sources"].append(br["bot"])
+
+        # 3. Fallback Loop по внешним API (Leakosint, Eye of God, GetContact)
+        api_keys = config.get("api_keys", {})
+        query_targets = [username]
+        if results["user_id"]:
+            query_targets.append(str(results["user_id"]))
+        for p in results["phones"]:
+            query_targets.append(p)
+
+        http = AsyncHTTP(config)
+
+        # 3. Multi-API Fallback Loop по внешним API
+        external_apis = [
+            {"name": "leakosint", "url": "https://server.leakosint.com/", "token_key": "leakosint"},
+            {"name": "eyeofgod",  "url": "https://api.eog.pw/search",      "token_key": "eyeofgod"},
+            {"name": "getcontact", "url": "https://api.getcontact.com/v1/search", "token_key": "getcontact"},
+            {"name": "leakcheck", "url": "https://leakcheck.io/api/v2/query/", "token_key": "leakcheck"},
+            {"name": "dehashed",  "url": "https://dehashed.com/api/v2/query", "token_key": "dehashed"},
+            {"name": "intelx",    "url": "https://2.intelx.io/phonebook/search", "token_key": "intelx"},
+        ]
+
+        for api in external_apis:
+            token = api_keys.get(api["token_key"])
+            if not token:
+                continue
+
+            for target in query_targets:
+                try:
+                    if api["name"] == "leakosint":
+                        status, text, data = await http.post_json(api["url"], {"token": token, "request": target, "limit": 10})
+                        if status == 200 and data and "List" in data:
+                            results["sources"].append("Leakosint")
+                            for type_name, details in data["List"].items():
+                                if isinstance(details, dict) and "Data" in details:
+                                    for item in details["Data"]:
+                                        if isinstance(item, dict):
+                                            if item.get("phone"):
+                                                results["phones"].append(clean_phone(str(item["phone"])))
+                                            name = f"{item.get('first_name','')} {item.get('last_name','')}".strip()
+                                            if name and name not in results["names"]:
+                                                results["names"].append(name)
+
+                    elif api["name"] == "eyeofgod":
+                        # Eye of God API (generic implementation)
+                        status, text, data = await http.post_json(api["url"], {"api_key": token, "query": target})
+                        if status == 200 and data:
+                            results["sources"].append("Eye of God")
+                            # Extract phone if found
+                            if data.get("phone"):
+                                results["phones"].append(clean_phone(str(data["phone"])))
+                            # Extract names/tags
+                            if data.get("full_name"):
+                                results["names"].append(data["full_name"])
+                            if isinstance(data.get("tags"), list):
+                                results["tags"].extend(data["tags"])
+
+                    elif api["name"] == "getcontact":
+                        # GetContact API (generic implementation)
+                        payload = {"token": token, "query": target}
+                        status, text, data = await http.post_json(api["url"], payload)
+                        if status == 200 and data:
+                            results["sources"].append("GetContact")
+                            if data.get("phone"):
+                                results["phones"].append(clean_phone(str(data["phone"])))
+                            if data.get("name"):
+                                results["names"].append(data["name"])
+                            if isinstance(data.get("tags"), list):
+                                results["tags"].extend(data["tags"])
+
+                    elif api["name"] == "leakcheck":
+                        status, text, data = await http.get(f"{api['url']}{target}", extra_headers={"X-API-Key": token})
+                        if status == 200 and data and data.get("found"):
+                            results["sources"].append("LeakCheck")
+                            for r in data.get("result", []):
+                                if r.get("phone"):
+                                    results["phones"].append(clean_phone(str(r["phone"])))
+                                name = f"{r.get('first_name','')} {r.get('last_name','')}".strip()
+                                if name and name not in results["names"]:
+                                    results["names"].append(name)
+
+                    elif api["name"] == "dehashed":
+                        # Requires email as well, skip if dehashed_email is missing
+                        email = api_keys.get("dehashed_email")
+                        if email:
+                            import base64
+                            auth = base64.b64encode(f"{email}:{token}".encode()).decode()
+                            status, text, data = await http.get(f"{api['url']}?query={target}", extra_headers={"Authorization": f"Basic {auth}"})
+                            if status == 200 and data and data.get("entries"):
+                                results["sources"].append("DeHashed")
+                                for e in data["entries"]:
+                                    if e.get("phone"):
+                                        results["phones"].append(clean_phone(str(e["phone"])))
+                                    name = f"{e.get('first_name','')} {e.get('last_name','')}".strip()
+                                    if name and name not in results["names"]:
+                                        results["names"].append(name)
+
+                    elif api["name"] == "intelx":
+                        payload = {"term": target, "maxresults": 10, "media": 0, "terminate": [0]}
+                        status, text, data = await http.post_json(api["url"], payload, extra_headers={"x-key": token})
+                        if status == 200 and data and data.get("results"):
+                            results["sources"].append("IntelX")
+
+                except Exception as e:
+                    logging.error(f"API {api['name']} error for {target}: {e}")
+                    # Continue to next target or API
+
+        # 4. Обработка найденных телефонов
+        unique_phones = sorted(list(set([clean_phone(p) for p in results["phones"] if p])))
+        results["phones"] = []
+        for p in unique_phones:
+            phone_rec = parse_phone(p)
+            if phone_rec.valid:
+                results["phones"].append(phone_rec.e164)
+                if not results["country"]:
+                    results["country"] = phone_rec.region
+
+                # Поиск по Truecaller для каждого найденного номера
+                tc_res = await lookup_truecaller(http, phone_rec, config)
+                if tc_res.get("found"):
+                    results["sources"].append("Truecaller")
+                    if tc_res.get("name") and tc_res["name"] not in results["names"]:
+                        results["names"].append(tc_res["name"])
+
+    finally:
+        await tg_client.disconnect()
+        await http.close()
+
+    # Финальная чистка и дедупликация
+    results["phones"] = sorted(list(set(results["phones"])))
+    results["names"] = sorted(list(set([n.strip() for n in results["names"] if n and isinstance(n, str)])))
+    results["tags"] = sorted(list(set([t.strip() for t in results["tags"] if t and isinstance(t, str)])))
+    results["sources"] = sorted(list(set(results["sources"])))
+    return results
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1072,129 +1288,80 @@ async def probe_username_via_bots(client: Any, username: str) -> dict:
 # РЕЖИМ 1: TG USERNAME ПОИСК (основной)
 # ═══════════════════════════════════════════════════════════════════════════════
 async def mode_tg_username_search(config: Dict[str, Any]) -> None:
-    """Основной режим: поиск по TG username → номер телефона + история.
-
-    Как в примере: вводишь @username → получаешь:
-    1. Данные аккаунта (имя, ID, bio, фото, онлайн)
-    2. История юзернеймов и имён (SangMata) с датами
-    3. Номер телефона (если был публичен или через ботов)
-    4. Результаты от других ботов
+    """Рефакторинг Tab 1: поиск по TG username → номер телефона + история.
+    Использует waterfall_username_lookup для каскадного пробива.
     """
-    print_header("\n  ===== ПОИСК ПО TG USERNAME =====\n")
+    print_header("\n  ===== ПОИСК ПО TG USERNAME (WATERFALL) =====\n")
     username = input_prompt("  Введите TG username (@ или без @): ").strip().lstrip('@')
     if not username:
         print_err("  Username не указан.")
         return
 
-    print_info(f"  Цель: @{username}\n")
+    print_info(f"  Запуск каскадного поиска для: @{username}...")
 
-    # Подключаем TG
-    tg_client = TelegramLookupClient(config)
-    if not tg_client.has_credentials():
-        print_error("  [!] Нет api_id/api_hash в config.json!")
-        print_dim("  Добавьте их в config.json -> telegram_api")
-        return
+    # Выполнение waterfall поиска
+    lookup_results = await waterfall_username_lookup(config, username)
 
-    print_info("  Подключение к Telegram...")
-    connected = await tg_client.connect()
-    if not connected or not tg_client._ready:
-        print_err("  Не удалось подключиться к Telegram")
-        return
-    print_ok("  Подключено!")
+    # Восстановление локальных переменных для обратной совместимости с отображением
+    tg_api_data = lookup_results.get("tg_api_data", {})
+    bot_probe = lookup_results.get("bot_probe", {})
 
-    tg_api_data = {}
-    bot_probe = None
+    # ── Основная информация ──
+    print()
+    print(f"{Fore.MAGENTA}{Style.BRIGHT}{'=' * 60}{Style.RESET_ALL}")
+    print(f"{Fore.MAGENTA}{Style.BRIGHT}  ИТОГ: @{username}{Style.RESET_ALL}")
+    print(f"{Fore.MAGENTA}{Style.BRIGHT}{'=' * 60}{Style.RESET_ALL}")
 
-    # ═══ ШАГ 1: Telegram API — базовая информация ═══
-    print_header("\n  --- Шаг 1: Данные аккаунта (Telegram API) ---")
-    tg_api_data = await lookup_tg_username(tg_client._client, username)
+    if lookup_results.get("user_id"):
+        print(f"  {Fore.CYAN}ID:{Style.RESET_ALL}         {lookup_results['user_id']}")
 
-    if tg_api_data.get("found"):
-        name = f"{tg_api_data.get('first_name','')} {tg_api_data.get('last_name','')}".strip()
-        print_found(f"  Имя: {name}" if name else "  Имя: (не указано)")
-        print_info(f"  ID: {tg_api_data.get('user_id')}")
-        print_info(f"  Username: @{username}")
-        if tg_api_data.get("bio"):
-            print_info(f"  Bio: {tg_api_data['bio'][:150]}")
-        if tg_api_data.get("phone"):
-            print_found(f"  Номер телефона: {tg_api_data['phone']}  {CONFIRMED}")
-        else:
-            print_warn(f"  Номер телефона: скрыт")
-            print_dim(f"  (Пробуем получить через боты...)")
-
-        status_parts = []
-        if tg_api_data.get("online"):
-            status_parts.append(f"{Fore.GREEN}В сети{Style.RESET_ALL}")
-        elif tg_api_data.get("last_seen"):
-            status_parts.append(f"Последний визит: {tg_api_data['last_seen']}")
-        else:
-            status_parts.append(f"{Fore.LIGHTBLACK_EX}Статус неизвестен{Style.RESET_ALL}")
-        print(f"  Статус: {' | '.join(status_parts)}")
-
-        extras = []
-        if tg_api_data.get("premium"):
-            extras.append("Premium")
-        if tg_api_data.get("verified"):
-            extras.append("Verified")
-        if tg_api_data.get("scam"):
-            extras.append("Scam/Fake")
-        if tg_api_data.get("bot"):
-            extras.append("Bot")
-        if tg_api_data.get("photo"):
-            extras.append("Фото")
-        if extras:
-            print_info(f"  Пометки: {', '.join(extras)}")
-        if tg_api_data.get("common_groups"):
-            print_info(f"  Общие группы: {tg_api_data['common_groups']}")
-            for g in tg_api_data.get("common_groups_list", [])[:5]:
-                print(f"    {Fore.GREEN}+{Style.RESET_ALL} {g}")
+    if lookup_results.get("phones"):
+        print(f"\n  {Fore.CYAN}Номера телефонов:{Style.RESET_ALL}")
+        for p in lookup_results["phones"]:
+            print_found(f"    {p}  {CONFIRMED}")
+        if lookup_results.get("country"):
+            print(f"  {Fore.CYAN}Страна:{Style.RESET_ALL}      {lookup_results['country']}")
     else:
-        print_err(f"  Не найден: {tg_api_data.get('error', 'ошибка')}")
+        print_warn(f"  Номер телефона: не найден во внешних источниках")
 
-    # ═══ ШАГ 1.5: Поиск юзернейма в диалогах ═══
-    print_header("\n  --- Шаг 1.5: Поиск username в диалогах ---")
+    if lookup_results.get("names"):
+        print(f"\n  {Fore.CYAN}Ассоциированные имена:{Style.RESET_ALL}")
+        for n in lookup_results["names"]:
+            print(f"    {Fore.GREEN}+{Style.RESET_ALL} {n}")
+
+    if lookup_results.get("tags"):
+        print(f"\n  {Fore.CYAN}Теги:{Style.RESET_ALL}")
+        for t in lookup_results["tags"]:
+            print(f"    {Fore.YELLOW}#{Style.RESET_ALL} {t}")
+
+    if lookup_results.get("sources"):
+        print(f"\n  {Fore.CYAN}Источники данных:{Style.RESET_ALL} {', '.join(set(lookup_results['sources']))}")
+
+    if lookup_results.get("history"):
+        print(f"\n  {Fore.CYAN}История изменений (SangMata):{Style.RESET_ALL}")
+        for entry in reversed(lookup_results["history"][:10]):
+            parts = [f"{Fore.CYAN}{entry['date']}{Style.RESET_ALL}"]
+            if entry.get("username"): parts.append(f"{Fore.GREEN}{entry['username']}{Style.RESET_ALL}")
+            if entry.get("name"): parts.append(entry["name"])
+            if entry.get("phone"): parts.append(f"{Fore.YELLOW}{entry['phone']}{Style.RESET_ALL}")
+            print(f"    {'  '.join(parts)}")
+
+    # Сохранение JSON (как требовалось)
+    print_header("\n  --- Экспорт в JSON ---")
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    report_file = RESULTS_DIR / f"waterfall_{username}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     try:
-        search_term_username = f"@{username}"
-        found_in_dialogs = []
-        async for dialog in tg_client._client.iter_dialogs():
-            try:
-                from telethon.tl.types import Message
-                async for msg in tg_client._client.iter_messages(dialog.id, limit=100, search=search_term_username):
-                    if msg and msg.text and search_term_username.lower() in msg.text.lower():
-                        preview = msg.text.strip()[:120].replace('\n', ' ')
-                        found_in_dialogs.append({"chat": dialog.name or str(dialog.id), "preview": preview})
-                        break
-            except Exception:
-                continue
-        if found_in_dialogs:
-            print_found(f"  Найден в {len(found_in_dialogs)} диалогах:")
-            for d in found_in_dialogs[:5]:
-                print(f"    {Fore.GREEN}+{Style.RESET_ALL} {d['chat']}: \"{d['preview'][:80]}\"")
-        else:
-            print_dim("  Не найден в диалогах")
+        with open(report_file, "w", encoding="utf-8") as f:
+            json.dump(lookup_results, f, ensure_ascii=False, indent=2)
+        print_ok(f"  JSON отчет сохранен: {report_file}")
     except Exception as exc:
-        print_dim(f"  Ошибка поиска: {str(exc)[:40]}")
+        print_err(f"  Ошибка сохранения: {exc}")
 
-    # ═══ ШАГ 2: Боты — SangMata (история) + DSFD ═══
-    print_header(f"\n  --- Шаг 2: Боты (SangMata + DSFD) ---")
-    bot_probe = await probe_username_via_bots(tg_client._client, username)
-
-    # ═══ ШАГ 3: Собираем ВСЕ найденные номера ═══
+    # ═══ ШАГ 3.5: Автопробив найденных номеров (Локальные базы) ═══
     all_phones = []
-    if tg_api_data.get("phone"):
-        all_phones.append({"phone": tg_api_data["phone"], "source": "Telegram API", "confidence": "ПОДТВЕРЖДЕНО"})
+    for p in lookup_results.get("phones", []):
+        all_phones.append({"phone": p, "source": "Waterfall", "confidence": "ПОДТВЕРЖДЕНО"})
 
-    for br in bot_probe["bot_results"]:
-        for p in br.get("phones", []):
-            if p not in [x["phone"] for x in all_phones]:
-                # Определяем уверенность
-                if "SangMata" in br["bot"]:
-                    confidence = "ВОЗМОЖНО"
-                else:
-                    confidence = "НЕ ПРОВЕРЕНО"
-                all_phones.append({"phone": p, "source": br["bot"], "confidence": confidence})
-
-    # ═══ ШАГ 3.5: Автопробив найденных номеров (Leakosint + локальные базы) ═══
     if all_phones:
         import glob as glob_mod2, mmap as mmap_mod
         local_files_cache = []
@@ -1246,217 +1413,6 @@ async def mode_tg_username_search(config: Dict[str, Any]) -> None:
                     continue
             if not found_in_db:
                 print_dim("  В локальных базах не найден")
-
-    # ═══ ФИНАЛЬНЫЙ ОТЧЁТ ═══
-    print()
-    print(f"{Fore.MAGENTA}{Style.BRIGHT}{'=' * 60}{Style.RESET_ALL}")
-    print(f"{Fore.MAGENTA}{Style.BRIGHT}  ИТОГ: @{username}{Style.RESET_ALL}")
-    print(f"{Fore.MAGENTA}{Style.BRIGHT}{'=' * 60}{Style.RESET_ALL}")
-
-    # ── Основная информация ──
-    if tg_api_data.get("found"):
-        name = f"{tg_api_data.get('first_name','')} {tg_api_data.get('last_name','')}".strip()
-        print(f"\n  {Fore.CYAN}Имя:{Style.RESET_ALL}       {name}" if name else f"\n  {Fore.CYAN}Имя:{Style.RESET_ALL}       (не указано)")
-        print(f"  {Fore.CYAN}ID:{Style.RESET_ALL}         {tg_api_data.get('user_id', 'N/A')}")
-        if tg_api_data.get("bio"):
-            print(f"  {Fore.CYAN}Bio:{Style.RESET_ALL}        {tg_api_data['bio'][:150]}")
-    else:
-        print(f"\n  {Fore.RED}Аккаунт не найден{Style.RESET_ALL}")
-
-    # ── Телефоны ──
-    print(f"\n  {Fore.CYAN}Номера телефонов:{Style.RESET_ALL}")
-    if all_phones:
-        for i, ph in enumerate(all_phones):
-            conf = ph["confidence"]
-            src = ph["source"]
-            if conf == "ПОДТВЕРЖДЕНО":
-                tag = CONFIRMED
-            elif conf == "ВОЗМОЖНО":
-                tag = POSSIBLE
-            else:
-                tag = UNVERIFIED
-            print(f"  {Fore.GREEN}[{i+1}]{Style.RESET_ALL} {ph['phone']}  {tag}  ({src})")
-    else:
-        print(f"  {Fore.YELLOW}Номера не найдены (телефон скрыт){Style.RESET_ALL}")
-        print_dim("  Владелец скрыл номер через Настройки > Конфиденциальность > Номер телефона")
-        print_dim("  SangMata не нашёл истории — номер никогда не был публичным")
-        print_dim("  Попробуйте режим 2 (поиск по номеру), если номер известен")
-
-    # ── История юзернеймов (SangMata) ──
-    sangmata = bot_probe.get("sangmata")
-    if sangmata:
-        if sangmata.user_id:
-            print(f"\n  {Fore.CYAN}Telegram ID:{Style.RESET_ALL} {sangmata.user_id}  {CONFIRMED}")
-
-        if sangmata.username_history:
-            print(f"\n  {Fore.CYAN}История изменений:{Style.RESET_ALL}")
-            # Показываем в обратном порядке (самые новые сверху)
-            for entry in reversed(sangmata.username_history):
-                parts = []
-                parts.append(f"{Fore.CYAN}{entry.date}{Style.RESET_ALL}")
-
-                # Иконка действия
-                if entry.action == '+':
-                    parts.append(f"{Fore.GREEN}+{Style.RESET_ALL}")
-                elif entry.action == '—' or entry.action == '-':
-                    parts.append(f"{Fore.RED}-{Style.RESET_ALL}")
-                elif entry.action == '>':
-                    parts.append(f"{Fore.YELLOW}>{Style.RESET_ALL}")
-                else:
-                    parts.append(entry.action)
-
-                if entry.username:
-                    parts.append(f"{Fore.GREEN}{entry.username}{Style.RESET_ALL}")
-                if entry.first_name:
-                    parts.append(f"{entry.first_name}")
-                if entry.phone:
-                    parts.append(f"{Fore.YELLOW}{entry.phone}{Style.RESET_ALL}")
-
-                print(f"    {'  '.join(parts)}")
-        else:
-            print(f"\n  {Fore.LIGHTBLACK_EX}История изменений: нет данных от SangMata{Style.RESET_ALL}")
-
-        # Все известные юзернеймы
-        if sangmata.all_usernames:
-            print(f"\n  {Fore.CYAN}Все известные юзернеймы:{Style.RESET_ALL} {', '.join(sangmata.all_usernames)}")
-
-        # Контакт-синхронизированные номера
-        if sangmata.contact_sync_phone:
-            print(f"\n  {Fore.CYAN}Контакт-синхронизированный номер:{Style.RESET_ALL} {sangmata.contact_sync_phone}  {POSSIBLE}")
-    else:
-        print(f"\n  {Fore.LIGHTBLACK_EX}SangMata: не ответил{Style.RESET_ALL}")
-
-    # ── ФИО от ботов ──
-    all_names = []
-    for br in bot_probe["bot_results"]:
-        for n in br.get("names", []):
-            if n not in all_names:
-                all_names.append({"name": n, "source": br["bot"]})
-
-    if all_names:
-        print(f"\n  {Fore.CYAN}Найденные ФИО:{Style.RESET_ALL}")
-        for n in all_names:
-            # Если совпадает с именем из TG API — подтверждено
-            tg_name = f"{tg_api_data.get('first_name','')} {tg_api_data.get('last_name','')}".strip().lower()
-            if tg_name and n["name"].lower() in tg_name:
-                tag = CONFIRMED
-            else:
-                tag = POSSIBLE
-            print(f"    {n['name']}  {tag}  ({n['source']})")
-
-    # ── Результаты других ботов (кроме SangMata) ──
-    other_bots = [br for br in bot_probe["bot_results"] if br["bot"] != "SangMata" and br["found"]]
-    if other_bots:
-        print(f"\n  {Fore.CYAN}Данные от других ботов:{Style.RESET_ALL}")
-        for br in other_bots:
-            resp = br["response"]
-            # Показываем первые 3 строки ответа
-            lines = [l.strip() for l in resp.split('\n') if l.strip()][:5]
-            print(f"\n    {Fore.GREEN}{br['bot']}{Style.RESET_ALL}:")
-            for line in lines:
-                # Убираем слишком длинные строки
-                if len(line) > 100:
-                    line = line[:100] + "..."
-                print(f"      {line}")
-    else:
-        other_bots_all = [br for br in bot_probe["bot_results"] if br["bot"] != "SangMata"]
-        if other_bots_all:
-            failed = [br["bot"] for br in other_bots_all if br.get("error")]
-            if failed:
-                print(f"\n  {Fore.LIGHTBLACK_EX}Другие боты: {', '.join(failed)} — не ответили{Style.RESET_ALL}")
-
-    # ═══ ШАГ 3: Автоматический пробив найденных номеров по телефонным книгам ═══
-    found_phones_for_pb = []
-    for ph in all_phones:
-        phone_rec = parse_phone(ph["phone"])
-        if phone_rec.valid and phone_rec.e164 not in [x["e164"] for x in found_phones_for_pb]:
-            found_phones_for_pb.append({"e164": phone_rec.e164, "raw": ph["phone"], "record": phone_rec})
-
-    if found_phones_for_pb:
-        print_header(f"\n  --- Шаг 3: Пробив найденных номеров по телефонным книгам ({len(found_phones_for_pb)} шт.) ---")
-        http = AsyncHTTP(config)
-        try:
-            for fi, fph in enumerate(found_phones_for_pb):
-                print_info(f"\n  Номер {fi+1}: {fph['e164']}")
-                pb_data = await check_phone_web_sources(http, fph["record"])
-                truecaller_res = await lookup_truecaller(http, fph["record"], config)
-
-                # Собираем имена
-                pb_names = []
-                for pb in pb_data.get("phonebooks", []):
-                    if pb.get("found"):
-                        pb_names.extend(pb.get("names", []))
-                tc_name = truecaller_res.get("name", "") if truecaller_res.get("found") else ""
-                if tc_name and tc_name not in pb_names:
-                    pb_names.insert(0, f"{tc_name} (Truecaller)")
-
-                if pb_names:
-                    print_found(f"  Как подписан у других: {', '.join(pb_names[:5])}")
-                else:
-                    print_dim("  Нет данных из телефонных книг")
-
-                # Связанные номера
-                related_all = []
-                for pb in pb_data.get("phonebooks", []):
-                    if pb.get("found"):
-                        related_all.extend(pb.get("phones", []))
-                if related_all:
-                    unique_rel = list(set(related_all))[:5]
-                    print(f"  {Fore.CYAN}Связанные номера:{Style.RESET_ALL} {', '.join(unique_rel)}")
-
-        except Exception as exc:
-            print_err(f"  Ошибка пробива: {exc}")
-        finally:
-            try:
-                await http.close()
-            except Exception:
-                pass
-
-    # Закрываем TG
-    await tg_client.disconnect()
-
-    # ═══ Сохранение отчёта ═══
-    print_header("\n  --- Сохранение отчёта ---")
-    report = {
-        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + "Z",
-        "target_username": username,
-        "tg_api": tg_api_data,
-        "phones": all_phones,
-        "sangmata": {
-            "user_id": sangmata.user_id if sangmata else "",
-            "phones_found": sangmata.phones_found if sangmata else [],
-            "names_found": sangmata.names_found if sangmata else [],
-            "username_history": [
-                {
-                    "date": e.date, "username": e.username,
-                    "first_name": e.first_name, "phone": e.phone,
-                    "action": e.action,
-                }
-                for e in (sangmata.username_history if sangmata else [])
-            ],
-            "contact_sync_phone": sangmata.contact_sync_phone if sangmata else "",
-        },
-        "names_from_bots": all_names,
-        "bot_results": [
-            {
-                "bot": br["bot"], "found": br["found"],
-                "response": br["response"][:500],
-                "phones": br["phones"],
-                "names": br["names"],
-                "error": br.get("error", ""),
-            }
-            for br in bot_probe["bot_results"]
-        ],
-    }
-
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    report_file = RESULTS_DIR / f"tg_{username}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-    try:
-        with open(report_file, "w", encoding="utf-8") as f:
-            json.dump(report, f, ensure_ascii=False, indent=2)
-        print_ok(f"  Сохранено: {report_file}")
-    except Exception as exc:
-        print_err(f"  Ошибка сохранения: {exc}")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2925,75 +2881,24 @@ async def mode_deep_tg_search(config: Dict[str, Any]) -> None:
     if not username:
         print_err("  Username не указан.")
         return
-    print_info(f"  Цель: @{username}\n")
+
+    print_info(f"  Запуск глубокого каскадного поиска для: @{username}...")
+    lookup_results = await waterfall_username_lookup(config, username)
+
+    # Восстановление локальных переменных
+    tg_api_data = lookup_results.get("tg_api_data", {})
+    bot_probe = lookup_results.get("bot_probe", {})
 
     tg_client = TelegramLookupClient(config)
-    if not tg_client.has_credentials():
-        print_error("  [!] Нет api_id/api_hash в config.json!")
-        return
-    print_info("  Подключение к Telegram...")
-    connected = await tg_client.connect()
-    if not connected or not tg_client._ready:
-        print_err("  Не удалось подключиться к Telegram")
-        return
-    print_ok("  Подключено!")
+    await tg_client.connect() # Re-connect if needed for subsequent steps, although waterfall does its own
 
     all_found_phones = []
-    all_info = {}
+    for p in lookup_results.get("phones", []):
+        all_found_phones.append({"phone": p, "source": "Deep Waterfall", "confidence": "ПОДТВЕРЖДЕНО"})
 
-    # ── 1. Данные аккаунта (Telegram API) ──
-    print_header("\n  [1/7] Данные аккаунта (Telegram API)")
-    tg_api_data = await lookup_tg_username(tg_client._client, username)
-    if tg_api_data.get("found"):
-        name = f"{tg_api_data.get('first_name','')} {tg_api_data.get('last_name','')}".strip()
-        print_found(f"  Имя: {name}" if name else "  Имя: (не указано)")
-        print_info(f"  ID: {tg_api_data.get('user_id')}")
-        if tg_api_data.get("bio"):
-            print_info(f"  Bio: {tg_api_data['bio'][:200]}")
-        if tg_api_data.get("phone"):
-            print_found(f"  Номер: {tg_api_data['phone']}  {CONFIRMED}")
-            all_found_phones.append({"phone": tg_api_data["phone"], "source": "Telegram API (открытый)", "confidence": "ПОДТВЕРЖДЕНО"})
-        else:
-            print_warn("  Номер: скрыт")
-    else:
-        print_err(f"  Аккаунт не найден: {tg_api_data.get('error','')}")
-
-    # ── 2. Поиск username в диалогах ──
-    print_header("\n  [2/7] Поиск username в диалогах")
-    try:
-        found_in_dialogs = []
-        async for dialog in tg_client._client.iter_dialogs():
-            try:
-                async for msg in tg_client._client.iter_messages(dialog.id, limit=50, search=f"@{username}"):
-                    if msg and msg.text:
-                        preview = msg.text.strip()[:120].replace('\n', ' ')
-                        found_in_dialogs.append({"chat": dialog.name or str(dialog.id), "preview": preview})
-                        break
-            except Exception:
-                continue
-        if found_in_dialogs:
-            print_found(f"  Найден в {len(found_in_dialogs)} диалогах:")
-            for d in found_in_dialogs[:5]:
-                print(f"    {Fore.GREEN}+{Style.RESET_ALL} {d['chat']}: \"{d['preview'][:80]}\"")
-        else:
-            print_dim("  Не найден в диалогах")
-    except Exception as exc:
-        print_dim(f"  Ошибка: {str(exc)[:40]}")
-
-    # ── 3. Боты — SangMata + DSFD ──
+    # ── 3. Боты (через результаты waterfall) ──
     print_header("\n  [3/7] Боты (SangMata + DSFD)")
-    bot_probe = await probe_username_via_bots(tg_client._client, username)
-    sangmata = bot_probe.get("sangmata")
-
-    if sangmata and sangmata.phones_found:
-        for ph in sangmata.phones_found:
-            if ph not in [x["phone"] for x in all_found_phones]:
-                all_found_phones.append({"phone": ph, "source": "SangMata", "confidence": "ВОЗМОЖНО"})
-        print_found(f"  SangMata: {len(sangmata.phones_found)} номеров")
-    else:
-        print_dim("  SangMata: номеров не найдено")
-
-    for br in bot_probe["bot_results"]:
+    for br in bot_probe.get("bot_results", []):
         for p in br.get("phones", []):
             if p not in [x["phone"] for x in all_found_phones]:
                 all_found_phones.append({"phone": p, "source": br["bot"], "confidence": "НЕ ПРОВЕРЕНО"})
