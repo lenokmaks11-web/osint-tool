@@ -1,0 +1,23 @@
+{
+    "telegram_api": {
+        "api_id": "",
+        "api_hash": "",
+        "session_name": "person_osint"
+    },
+    "telegram_sessions": [],
+    "api_keys": {
+        "leakcheck": "",
+        "dehashed": "",
+        "dehashed_email": "",
+        "truecaller": "",
+        "truecaller_installation_id": "",
+        "intelx": "",
+        "leakosint": "",
+        "eyeofgod": "",
+        "getcontact": ""
+    },
+    "settings": {
+        "timeout": 15,
+        "max_concurrent_requests": 40
+    }
+}

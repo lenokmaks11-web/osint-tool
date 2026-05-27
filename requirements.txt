@@ -1,0 +1,8 @@
+telethon>=1.34.0
+aiohttp>=3.9.0
+aiohttp-socks>=0.8.0
+phonenumbers>=8.13.0
+colorama>=0.4.6
+fake-useragent>=1.4.0
+certifi>=2024.0.0
+pystyle>=0.1.0
